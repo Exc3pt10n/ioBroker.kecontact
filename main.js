@@ -1925,11 +1925,7 @@ class Kecontact extends utils.Adapter {
      * @returns current from which to switch to 3p in mA
      */
     getCurrentForSwitchTo3p() {
-        // The 1p current must cover the minimum current on all target phases after the switch,
-        // otherwise the current per phase drops below the minimum right after switching to 3p
-        // and the next cycle switches back to 1p. get1p3pPhases() returns 1 while reduced, so
-        // it must not be used as the target phase count here.
-        return this.getMinCurrent() * 3 * 1.1;
+        return this.getMinCurrent() * this.get1p3pPhases() * 1.1;
     }
 
     /**
@@ -1990,8 +1986,13 @@ class Kecontact extends utils.Adapter {
     get1p3pPhases() {
         if (this.isReducedChargingBecause1p3p()) {
             let phases = this.getStateDefault0(this.stateChargingPhases);
-            // NOTE: do not disable the 1p/3p switch here - a getter must not mutate state.
-            // The mismatch detection lives in check1p3pPhaseMismatch(), called from checkWallboxPower().
+            if (this.isVehicleCharging() && phases > 1 && this.getChargingPhaseCount() > 1) {
+                this.log.error(
+                    `Charging with ${phases} but reduced (1p) expected, disabling 1p/3p switch for this charging session`,
+                );
+                this.reset1p3pSwitching();
+                this.stepFor1p3pSwitching = -1;
+            }
             if (phases <= 0) {
                 phases = this.getStateDefault0(this.stateManualPhases);
             }
@@ -2004,25 +2005,6 @@ class Kecontact extends utils.Adapter {
             return phases;
         }
         return this.getChargingPhaseCount();
-    }
-
-    /**
-     * Detects a mismatch between the expected reduced (1p) charging and the phases actually
-     * reported by the wallbox. Disables the 1p/3p switch for this charging session in that case.
-     * Kept out of get1p3pPhases() so that the getter stays side-effect free.
-     */
-    check1p3pPhaseMismatch() {
-        if (!this.isReducedChargingBecause1p3p()) {
-            return;
-        }
-        const phases = this.getStateDefault0(this.stateChargingPhases);
-        if (this.isVehicleCharging() && phases > 1 && this.getChargingPhaseCount() > 1) {
-            this.log.error(
-                `Charging with ${phases} but reduced (1p) expected, disabling 1p/3p switch for this charging session`,
-            );
-            this.reset1p3pSwitching();
-            this.stepFor1p3pSwitching = -1;
-        }
     }
 
     /**
@@ -2166,9 +2148,7 @@ class Kecontact extends utils.Adapter {
 
     /**
      * Returns the rounded value for charging amperage possible based on the defined power and phases given to the function.
-     * A defined negative addPower is subtracted here to preserve power for other consumers, so callers must NOT
-     * add a negative addPower to the power again (only a positive addPower may be added by the caller).
-     * The value is rounded according to amperageDelta.
+     * A defined negative addPower will be added to preserve power for other consumers. The value is rounded according to amperageDelta.
      *
      * @param power power in Watts used for calculation
      * @param phases number of phases to be used for calculation
@@ -2241,16 +2221,13 @@ class Kecontact extends utils.Adapter {
      * Checks whether switching between phases can not be performed since minimum waiting time has not yet reached.
      *
      * @param aktDate current time as Date object
-     * @param sw1p3pTimestamp timestamp of last 1p/3p switch, or null to read it from state
      * @returns true if minimum time between switching phased was not yet reached
      */
-    isContinueDueToMin1p3pSwTime(aktDate, sw1p3pTimestamp = null) {
+    isContinueDueToMin1p3pSwTime(aktDate) {
         if (this.min1p3pSwSec <= 0) {
             return false;
         }
-        // Prefer the timestamp already read by the caller: re-reading the state here can
-        // return a stale value because setStateAck() is asynchronous.
-        const sw1p3pDate = sw1p3pTimestamp !== null ? sw1p3pTimestamp : this.getStateAsDate(this.state1p3pSwTimestamp);
+        const sw1p3pDate = this.getStateAsDate(this.state1p3pSwTimestamp);
         if (sw1p3pDate === null) {
             return false;
         }
@@ -2296,7 +2273,6 @@ class Kecontact extends utils.Adapter {
     }
 
     checkWallboxPower() {
-        this.check1p3pPhaseMismatch();
         // update charging state also between two calculations to recognize charging session
         // before a new calculation will stop it again (as long as chargingTimestamp was not yet set)
         // it can be stopped immediatelly with no respect to minimim charging time...
@@ -2370,10 +2346,7 @@ class Kecontact extends utils.Adapter {
             this.lastCalculating !== null &&
             newDate.getTime() - this.lastCalculating.getTime() < this.intervalCalculating
         ) {
-            // Only cap the current between calculations, never stop charging here: tempMax may
-            // be 0 (e.g. a transient surplus dip), which would bypass the minimum charging /
-            // consumption time and 1p/3p switch guards of the full calculation below.
-            if (tempMax >= this.getMinCurrent() && this.getStateDefault0(this.stateWallboxCurrent) > tempMax) {
+            if (this.getStateDefault0(this.stateWallboxCurrent) > tempMax) {
                 this.log.debug(`set intermediate charging maximum of ${tempMax} mA`);
                 this.regulateWallbox(tempMax);
             }
@@ -2495,12 +2468,8 @@ class Kecontact extends utils.Adapter {
                                 this.log.debug(
                                     `check with additional power of: ${addPower} and underUsage: ${this.underusage}`,
                                 );
-                                // only a positive addPower is added here: a negative one is already
-                                // reserved inside getAmperage() and must not be subtracted twice
-                                curr = this.getAmperage(
-                                    available + (addPower > 0 ? addPower : 0) + this.underusage,
-                                    phases,
-                                );
+                                // a negative addPower is already reserved in getAmperage(), do not subtract it twice
+                                curr = this.getAmperage(available + Math.max(addPower, 0) + this.underusage, phases);
                                 if (curr >= this.getMinCurrent()) {
                                     this.logInfoOrDebug(
                                         'tolerated under-usage of charge power, continuing charging session',
@@ -2659,7 +2628,7 @@ class Kecontact extends utils.Adapter {
                 this.log.debug(
                     `no switching to 1 phase because of minimum grid consumption time: ${consumptionTimestamp}`,
                 );
-            } else if (sw1p3pTimestamp !== null && this.isContinueDueToMin1p3pSwTime(newDate, sw1p3pTimestamp)) {
+            } else if (sw1p3pTimestamp !== null && this.isContinueDueToMin1p3pSwTime(newDate)) {
                 this.log.debug(`no switching to 1 phase because of minimum time between switching: ${sw1p3pTimestamp}`);
             } else {
                 result['newValueFor1p3pSwitching'] = this.valueFor1pCharging;
@@ -2686,7 +2655,7 @@ class Kecontact extends utils.Adapter {
             let isSwitchFrom1pTo3p = false;
             if (this.isContinueDueToMinChargingTime(newDate, chargeTimestamp)) {
                 this.log.debug(`no switching to ${phases} phases because of minimum charging time: ${chargeTimestamp}`);
-            } else if (sw1p3pTimestamp !== null && this.isContinueDueToMin1p3pSwTime(newDate, sw1p3pTimestamp)) {
+            } else if (sw1p3pTimestamp !== null && this.isContinueDueToMin1p3pSwTime(newDate)) {
                 this.log.debug(
                     `no switching to ${phases} phase because of minimum time between switching: ${sw1p3pTimestamp}`,
                 );

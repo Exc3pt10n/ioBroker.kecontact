@@ -734,3 +734,78 @@ describe('failsafe mode for §14a EnWG', () => {
         });
     });
 });
+
+describe('tolerated under-usage together with addPower', () => {
+    /**
+     * Run one regulation cycle of an active PV charging session (1 phase, 230 V, minimum 6 A = 1380 W).
+     *
+     * @param {{surplus: number, addPower: number, underusage: number}} values power values in watts
+     * @returns {{commands: number[], datagrams: string[]}} currents set and datagrams sent to the wallbox
+     */
+    function runCycle({ surplus, addPower, underusage }) {
+        const adapter = createAdapter();
+
+        adapter.minChargeSeconds = 0;
+        adapter.minConsumptionSeconds = 0;
+        adapter.underusage = underusage;
+        adapter.minAmperage = 6000;
+        adapter.voltage = 230;
+        adapter.amperageDelta = 500;
+        adapter.isPassive = false;
+        adapter.lastCalculating = null; // force a real calculation this cycle
+        adapter.maxGridPowerActive = false;
+        adapter.maxAmperageActive = false;
+        adapter.config = { authChargingTime: 0, lessInfoLogs: false };
+
+        adapter.getMaxCurrent = () => 16000;
+        adapter.getMinCurrent = () => 6000;
+        adapter.get1p3pPhases = () => 1;
+        adapter.getMaxCurrentEnWG = () => -1;
+        adapter.check1p3pSwitching = () => false;
+        adapter.has1P3PAutomatic = () => false;
+        adapter.isX2PhaseSwitch = () => false;
+        adapter.set1p3pSwitching = () => false;
+        adapter.isUsingBatteryForMinimumChargingOfVehicle = () => false;
+        adapter.isPvAutomaticsActive = () => true;
+        adapter.isVehiclePlugged = () => true;
+        adapter.isVehicleCharging = () => true;
+        adapter.isDynamicChargingActive = () => true;
+        adapter.isNoChargingDueToInteruptedStateOfWallbox = () => false;
+        adapter.getVehicleSoC = () => adapter.NO_SOC_DEFINED;
+        adapter.getSurplusWithoutWallbox = () => surplus;
+
+        adapter.setStateInternal(adapter.stateAddPower, addPower);
+        adapter.setStateInternal(adapter.stateChargeTimestamp, new Date(Date.now() - 60 * 1000).toString());
+        adapter.setStateInternal(adapter.stateWallboxEnabled, true);
+        adapter.setStateInternal(adapter.stateWallboxCurrent, 6000);
+
+        const commands = [];
+        adapter.regulateWallbox = milliAmpere => commands.push(milliAmpere);
+        const datagrams = [];
+        adapter.sendUdpDatagram = message => datagrams.push(message);
+
+        adapter.checkWallboxPower();
+        return { commands, datagrams };
+    }
+
+    it('subtracts a negative addPower only once', () => {
+        // 1000 W + 1000 W under-usage - 500 W reserve = 1500 W, which is enough for 1380 W
+        const { commands, datagrams } = runCycle({ surplus: 1000, addPower: -500, underusage: 1000 });
+        expect(commands).to.deep.equal([6000]);
+        expect(datagrams).to.deep.equal([]);
+    });
+
+    it('still reserves the negative addPower', () => {
+        // 1000 W + 1000 W under-usage - 800 W reserve = 1200 W, which is not enough
+        const { commands, datagrams } = runCycle({ surplus: 1000, addPower: -800, underusage: 1000 });
+        expect(commands).to.deep.equal([]);
+        expect(datagrams).to.deep.equal(['ena 0']);
+    });
+
+    it('still adds a positive addPower', () => {
+        // 500 W + 400 W + 600 W = 1500 W; neither addPower nor under-usage alone would be enough
+        const { commands, datagrams } = runCycle({ surplus: 500, addPower: 400, underusage: 600 });
+        expect(commands).to.deep.equal([6000]);
+        expect(datagrams).to.deep.equal([]);
+    });
+});
